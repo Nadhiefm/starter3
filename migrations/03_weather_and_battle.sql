@@ -1,13 +1,13 @@
 ALTER TABLE player_saves ADD COLUMN current_weather INTEGER NOT NULL DEFAULT 0
     CHECK (current_weather BETWEEN 0 AND 2);
 
-CREATE TABLE player_catches (
+CREATE TABLE IF NOT EXISTS player_catches (
     user_id INTEGER NOT NULL REFERENCES player_saves(user_id) ON DELETE CASCADE,
     catch_id INTEGER NOT NULL CHECK (catch_id BETWEEN 1 AND 3),
     PRIMARY KEY (user_id, catch_id)
 );
 
-CREATE TABLE battle_logs (
+CREATE TABLE IF NOT EXISTS battle_logs (
     id INTEGER PRIMARY KEY,
     user_id INTEGER NOT NULL REFERENCES player_saves(user_id) ON DELETE CASCADE,
     battle_id TEXT NOT NULL CHECK (length(battle_id) > 0),
@@ -21,4 +21,4 @@ CREATE TABLE battle_logs (
     UNIQUE (user_id, battle_id, turn_no)
 );
 
-CREATE INDEX battle_logs_user_order ON battle_logs (user_id, id);
+CREATE INDEX IF NOT EXISTS battle_logs_user_order ON battle_logs (user_id, id);
