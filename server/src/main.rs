@@ -166,6 +166,20 @@ fn migrate_schema(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+fn setup_connection(conn: &mut Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    migrate_schema(conn)
+}
+
+fn build_app(state: Arc<AppState>, public_dir: &Path) -> Router {
+    Router::new()
+        .route("/api/login", post(login_or_register))
+        .route("/api/progress", post(save_progress))
+        .route("/api/battle-logs", get(battle_logs))
+        .fallback_service(ServeDir::new(public_dir))
+        .with_state(state)
+}
+
 #[tokio::main]
 async fn main() {
     let server_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -181,18 +195,14 @@ async fn main() {
         .expect("Gagal membuka port");
     let port = listener.local_addr().unwrap().port();
     let mut conn = Connection::open(&db_path).expect("Gagal membuka game.db");
-    migrate_schema(&mut conn).expect("Gagal menjalankan migrasi SQLite");
+    setup_connection(&mut conn).expect("Gagal menjalankan migrasi SQLite");
 
-    let app = Router::new()
-        .route("/api/login", post(login_or_register))
-        .route("/api/progress", post(save_progress))
-        .route("/api/battle-logs", get(battle_logs))
-        .fallback_service(ServeDir::new(&public_dir))
-        .with_state(Arc::new(AppState {
-            db: Mutex::new(conn),
-            sessions: Mutex::new(HashMap::new()),
-            auth_slots: Semaphore::new(2),
-        }));
+    let state = Arc::new(AppState {
+        db: Mutex::new(conn),
+        sessions: Mutex::new(HashMap::new()),
+        auth_slots: Semaphore::new(2),
+    });
+    let app = build_app(state, &public_dir);
 
     println!("Database SQLite: {}", db_path.display());
     println!("Folder statis: {}", public_dir.display());
