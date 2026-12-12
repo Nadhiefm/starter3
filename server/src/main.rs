@@ -24,6 +24,10 @@ use tower_http::services::ServeDir;
 
 const SESSION_COOKIE: &str = "vector_valley_session_sprint03_student";
 const SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
+const MAX_USERNAME_LEN: usize = 64;
+const MAX_PASSWORD_LEN: usize = 128;
+const MAX_BATTLE_ID_LEN: usize = 64;
+const MAX_TURN_TEXT_LEN: usize = 32;
 
 type ApiError = (StatusCode, Json<ErrorResponse>);
 
@@ -102,6 +106,14 @@ impl ProgressRequest {
                 || !(0..=3).contains(&turn.encounter)
                 || turn.player_hp < 0
                 || turn.enemy_hp < 0
+                || turn.battle_id.len() > MAX_BATTLE_ID_LEN
+                || [
+                    &turn.action,
+                    &turn.enemy_action,
+                    &turn.outcome,
+                ]
+                .iter()
+                .any(|value| value.len() > MAX_TURN_TEXT_LEN)
                 || [
                     &turn.battle_id,
                     &turn.action,
@@ -166,6 +178,21 @@ fn migrate_schema(conn: &mut Connection) -> rusqlite::Result<()> {
     tx.commit()
 }
 
+fn setup_connection(conn: &mut Connection) -> rusqlite::Result<()> {
+    conn.busy_timeout(Duration::from_secs(5))?;
+    migrate_schema(conn)
+}
+
+fn build_app(state: Arc<AppState>, public_dir: &Path) -> Router {
+    Router::new()
+        .route("/api/login", post(login_or_register))
+        .route("/api/state", get(current_state))
+        .route("/api/progress", post(save_progress))
+        .route("/api/battle-logs", get(battle_logs))
+        .fallback_service(ServeDir::new(public_dir))
+        .with_state(state)
+}
+
 #[tokio::main]
 async fn main() {
     let server_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -181,18 +208,14 @@ async fn main() {
         .expect("Gagal membuka port");
     let port = listener.local_addr().unwrap().port();
     let mut conn = Connection::open(&db_path).expect("Gagal membuka game.db");
-    migrate_schema(&mut conn).expect("Gagal menjalankan migrasi SQLite");
+    setup_connection(&mut conn).expect("Gagal menjalankan migrasi SQLite");
 
-    let app = Router::new()
-        .route("/api/login", post(login_or_register))
-        .route("/api/progress", post(save_progress))
-        .route("/api/battle-logs", get(battle_logs))
-        .fallback_service(ServeDir::new(&public_dir))
-        .with_state(Arc::new(AppState {
-            db: Mutex::new(conn),
-            sessions: Mutex::new(HashMap::new()),
-            auth_slots: Semaphore::new(2),
-        }));
+    let state = Arc::new(AppState {
+        db: Mutex::new(conn),
+        sessions: Mutex::new(HashMap::new()),
+        auth_slots: Semaphore::new(2),
+    });
+    let app = build_app(state, &public_dir);
 
     println!("Database SQLite: {}", db_path.display());
     println!("Folder statis: {}", public_dir.display());
@@ -293,10 +316,17 @@ async fn login_or_register(
     headers: HeaderMap,
     Json(req): Json<Credentials>,
 ) -> Result<(HeaderMap, Json<StateResponse>), ApiError> {
-    if req.username.trim().is_empty() || req.password.is_empty() {
+    let username = req.username.trim();
+    if username.is_empty() || req.password.is_empty() {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "Nama pengguna dan kata sandi wajib diisi.",
+        ));
+    }
+    if username.len() > MAX_USERNAME_LEN || req.password.len() > MAX_PASSWORD_LEN {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Nama pengguna atau kata sandi terlalu panjang.",
         ));
     }
     let auth_state = Arc::clone(&state);
@@ -440,6 +470,20 @@ fn persist_progress(
     Ok(response)
 }
 
+async fn current_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<([(header::HeaderName, &'static str); 1], Json<StateResponse>), ApiError> {
+    let user_id = session_user(&state, &headers)?;
+    let progress = tokio::task::spawn_blocking(move || {
+        let conn = lock(&state.db)?;
+        read_progress(&conn, user_id).map_err(internal_error)
+    })
+    .await
+    .map_err(internal_error)??;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(progress)))
+}
+
 async fn battle_logs(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -457,4 +501,290 @@ async fn battle_logs(
     .await
     .map_err(internal_error)??;
     Ok(([(header::CACHE_CONTROL, "no-store")], Json(logs)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpStream};
+
+    struct TestClient {
+        addr: SocketAddr,
+        state: Arc<AppState>,
+    }
+
+    async fn spawn_test_server() -> TestClient {
+        let mut conn = Connection::open_in_memory().expect("open in-memory SQLite");
+        setup_connection(&mut conn).expect("migrate in-memory SQLite");
+        let state = Arc::new(AppState {
+            db: Mutex::new(conn),
+            sessions: Mutex::new(HashMap::new()),
+            auth_slots: Semaphore::new(2),
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().expect("local addr");
+        let app = build_app(Arc::clone(&state), Path::new("../public"));
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        TestClient { addr, state }
+    }
+
+    async fn send_request(
+        addr: SocketAddr,
+        method: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<&str>,
+    ) -> (u16, Vec<(String, String)>, String) {
+        let method = method.to_string();
+        let path = path.to_string();
+        let cookie = cookie.map(str::to_string);
+        let body = body.map(str::to_string);
+
+        tokio::task::spawn_blocking(move || {
+            let mut stream = TcpStream::connect(addr).expect("connect to test server");
+            let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+            if let Some(cookie) = cookie {
+                req.push_str(&format!("Cookie: {cookie}\r\n"));
+            }
+            if let Some(body) = &body {
+                req.push_str("Content-Type: application/json\r\n");
+                req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+                req.push_str("\r\n");
+                req.push_str(body);
+            } else {
+                req.push_str("\r\n");
+            }
+            stream.write_all(req.as_bytes()).expect("write request");
+
+            let mut raw = String::new();
+            stream.read_to_string(&mut raw).expect("read response");
+            let (head, resp_body) = raw.split_once("\r\n\r\n").expect("valid HTTP response");
+            let mut lines = head.lines();
+            let status_line = lines.next().expect("status line");
+            let status = status_line
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u16>().ok())
+                .expect("numeric status code");
+            let headers = lines
+                .filter_map(|line| {
+                    line.split_once(':')
+                        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+                })
+                .collect();
+            (status, headers, resp_body.to_string())
+        })
+        .await
+        .expect("request task")
+    }
+
+    fn extract_session_cookie(headers: &[(String, String)]) -> String {
+        headers
+            .iter()
+            .find(|(k, _)| k == "set-cookie")
+            .and_then(|(_, v)| v.split(';').next())
+            .expect("session cookie in set-cookie header")
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn login_registers_relogins_and_rejects_wrong_password() {
+        let client = spawn_test_server().await;
+
+        let (status, headers, body) = send_request(
+            client.addr,
+            "POST",
+            "/api/login",
+            None,
+            Some(r#"{"username":"alifah-uji","password":"Password-Uji-01!"}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains(r#""weather":0"#));
+        assert!(body.contains(r#""catches":[]"#));
+        let cookie = extract_session_cookie(&headers);
+        assert!(cookie.starts_with(SESSION_COOKIE));
+
+        let (status, _, body) = send_request(
+            client.addr,
+            "POST",
+            "/api/login",
+            None,
+            Some(r#"{"username":"alifah-uji","password":"Password-Uji-01!"}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains(r#""weather":0"#));
+
+        let (status, _, _) = send_request(
+            client.addr,
+            "POST",
+            "/api/login",
+            None,
+            Some(r#"{"username":"alifah-uji","password":"SalahPassword!"}"#),
+        )
+        .await;
+        assert_eq!(status, 401);
+    }
+
+    #[tokio::test]
+    async fn progress_and_state_persist_across_sessions() {
+        let client = spawn_test_server().await;
+
+        let (status, headers, _) = send_request(
+            client.addr,
+            "POST",
+            "/api/login",
+            None,
+            Some(r#"{"username":"pemain-cuaca","password":"Password-Uji-02!"}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let cookie1 = extract_session_cookie(&headers);
+
+        let (status, _, body) = send_request(
+            client.addr,
+            "POST",
+            "/api/progress",
+            Some(&cookie1),
+            Some(r#"{"weather":2,"catches":[1,3]}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains(r#""weather":2"#));
+        assert!(body.contains(r#""catches":[1,3]"#));
+
+        // Login ulang dengan sesi baru dan pastikan progres tetap termuat.
+        let (status, headers2, body2) = send_request(
+            client.addr,
+            "POST",
+            "/api/login",
+            None,
+            Some(r#"{"username":"pemain-cuaca","password":"Password-Uji-02!"}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body2.contains(r#""weather":2"#));
+        assert!(body2.contains(r#""catches":[1,3]"#));
+        let cookie2 = extract_session_cookie(&headers2);
+
+        let (status, _, state_body) =
+            send_request(client.addr, "GET", "/api/state", Some(&cookie2), None).await;
+        assert_eq!(status, 200);
+        assert!(state_body.contains(r#""weather":2"#));
+        assert!(state_body.contains(r#""catches":[1,3]"#));
+    }
+
+    #[tokio::test]
+    async fn battle_logs_and_retry_idempotency() {
+        let client = spawn_test_server().await;
+
+        let (status, headers, _) = send_request(
+            client.addr,
+            "POST",
+            "/api/login",
+            None,
+            Some(r#"{"username":"pemain-duel","password":"Password-Uji-03!"}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let cookie = extract_session_cookie(&headers);
+
+        let turn_payload = r#"{"weather":1,"catches":[2],"turn":{"battle_id":"battle-abc-001","turn_no":1,"encounter":0,"action":"attack","enemy_action":"guard","player_hp":34,"enemy_hp":30,"outcome":"ongoing"}}"#;
+        let (status, _, _) = send_request(
+            client.addr,
+            "POST",
+            "/api/progress",
+            Some(&cookie),
+            Some(turn_payload),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        // Retry dengan payload yang sama persis -> 200 OK tanpa baris duplikat.
+        let (status, _, _) = send_request(
+            client.addr,
+            "POST",
+            "/api/progress",
+            Some(&cookie),
+            Some(turn_payload),
+        )
+        .await;
+        assert_eq!(status, 200);
+
+        let count: i64 = {
+            let conn = client.state.db.lock().expect("lock db");
+            conn.query_row("SELECT COUNT(*) FROM battle_logs", [], |row| row.get(0))
+                .expect("count battle_logs")
+        };
+        assert_eq!(count, 1);
+
+        // Payload dengan (battle_id, turn_no) sama tetapi isi berbeda -> 409 Conflict.
+        let conflicting_payload = r#"{"weather":1,"catches":[2],"turn":{"battle_id":"battle-abc-001","turn_no":1,"encounter":0,"action":"guard","enemy_action":"attack","player_hp":31,"enemy_hp":35,"outcome":"ongoing"}}"#;
+        let (status, _, _) = send_request(
+            client.addr,
+            "POST",
+            "/api/progress",
+            Some(&cookie),
+            Some(conflicting_payload),
+        )
+        .await;
+        assert_eq!(status, 409);
+
+        let (status, _, logs_body) =
+            send_request(client.addr, "GET", "/api/battle-logs", Some(&cookie), None).await;
+        assert_eq!(status, 200);
+        assert!(logs_body.contains(r#""battle_id":"battle-abc-001""#));
+        assert!(logs_body.contains(r#""turn_no":1"#));
+    }
+
+    #[tokio::test]
+    async fn rejects_unauthenticated_and_invalid_payloads() {
+        let client = spawn_test_server().await;
+
+        for (method, path, body) in [
+            ("GET", "/api/state", None),
+            ("GET", "/api/battle-logs", None),
+            ("POST", "/api/progress", Some(r#"{"weather":0,"catches":[]}"#)),
+        ] {
+            let (status, _, _) = send_request(client.addr, method, path, None, body).await;
+            assert_eq!(status, 401);
+        }
+
+        let (status, headers, _) = send_request(
+            client.addr,
+            "POST",
+            "/api/login",
+            None,
+            Some(r#"{"username":"pemain-valid","password":"Password-Uji-04!"}"#),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let cookie = extract_session_cookie(&headers);
+
+        for invalid_payload in [
+            r#"{"weather":3,"catches":[]}"#,
+            r#"{"weather":-1,"catches":[]}"#,
+            r#"{"weather":0,"catches":[1,1]}"#,
+            r#"{"weather":0,"catches":[4]}"#,
+            r#"{"weather":0,"catches":[],"turn":{"battle_id":"b1","turn_no":0,"encounter":0,"action":"attack","enemy_action":"guard","player_hp":10,"enemy_hp":10,"outcome":"ongoing"}}"#,
+            r#"{"weather":0,"catches":[],"turn":{"battle_id":" ","turn_no":1,"encounter":0,"action":"attack","enemy_action":"guard","player_hp":10,"enemy_hp":10,"outcome":"ongoing"}}"#,
+            r#"{"weather":0,"catches":[],"turn":{"battle_id":"b1","turn_no":1,"encounter":4,"action":"attack","enemy_action":"guard","player_hp":10,"enemy_hp":10,"outcome":"ongoing"}}"#,
+        ] {
+            let (status, _, _) = send_request(
+                client.addr,
+                "POST",
+                "/api/progress",
+                Some(&cookie),
+                Some(invalid_payload),
+            )
+            .await;
+            assert_eq!(status, 400, "expected 400 for {invalid_payload}");
+        }
+    }
 }
