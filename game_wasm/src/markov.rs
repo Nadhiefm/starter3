@@ -7,15 +7,28 @@ pub fn advance<const N: usize>(
     distribution: Distribution<N>,
     transition: Transition<N>,
 ) -> Distribution<N> {
-    let _ = (distribution, transition);
-    todo!("Implement the matrix-vector product P x")
+    transition.map(|row| row.iter().zip(distribution).map(|(p, x)| p * x).sum())
 }
 
 /// Find a stationary distribution of a two-state chain by power iteration.
 /// A chain with two absorbing states keeps the uniform starting distribution.
 pub fn stationary(transition: Transition) -> Distribution {
-    let _ = transition;
-    todo!("Implement power iteration for the stationary distribution")
+    let mut x = [0.5, 0.5];
+    let a = transition[1][0];
+    let b = transition[0][1];
+    if a == b {
+        return x;
+    }
+    // In two states the net flow divided by a+b equals the error in x[0].
+    // Check it using off-diagonal entries, even when P*x rounds back to x.
+    for _ in 0..128 {
+        if (a * x[0] - b * x[1]).abs() < 1e-14 * (a + b) {
+            return x;
+        }
+        x = advance(x, transition);
+    }
+    // Slow mixing: solve the same fixed-point equation a*x[0] = b*x[1].
+    [b / (a + b), a / (a + b)]
 }
 
 /// Sample a state and return the updated RNG seed along with the state index.

@@ -425,6 +425,17 @@ mod tests {
     }
 
     #[test]
+    fn unknown_weather_starts_clear_and_draws_from_clear_column() {
+        let mut game = Game::new(0, 255, vec![]);
+        assert_eq!(read(game.snapshot())["weather"], 0);
+        assert_eq!(game.advance_weather(), 0);
+        assert_eq!(
+            read(game.snapshot())["weather_probabilities"],
+            json!([0.70, 0.25, 0.05])
+        );
+    }
+
+    #[test]
     fn weather_samples_from_the_current_state_and_catches_are_normalized() {
         let mut game = Game::new(0, 2, vec![0, 2, 2, 1, 4]);
         let initial = read(game.snapshot());
