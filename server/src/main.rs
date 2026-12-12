@@ -24,6 +24,10 @@ use tower_http::services::ServeDir;
 
 const SESSION_COOKIE: &str = "vector_valley_session_sprint03_student";
 const SESSION_TTL: Duration = Duration::from_secs(8 * 60 * 60);
+const MAX_USERNAME_LEN: usize = 64;
+const MAX_PASSWORD_LEN: usize = 128;
+const MAX_BATTLE_ID_LEN: usize = 64;
+const MAX_TURN_TEXT_LEN: usize = 32;
 
 type ApiError = (StatusCode, Json<ErrorResponse>);
 
@@ -102,6 +106,14 @@ impl ProgressRequest {
                 || !(0..=3).contains(&turn.encounter)
                 || turn.player_hp < 0
                 || turn.enemy_hp < 0
+                || turn.battle_id.len() > MAX_BATTLE_ID_LEN
+                || [
+                    &turn.action,
+                    &turn.enemy_action,
+                    &turn.outcome,
+                ]
+                .iter()
+                .any(|value| value.len() > MAX_TURN_TEXT_LEN)
                 || [
                     &turn.battle_id,
                     &turn.action,
@@ -174,6 +186,7 @@ fn setup_connection(conn: &mut Connection) -> rusqlite::Result<()> {
 fn build_app(state: Arc<AppState>, public_dir: &Path) -> Router {
     Router::new()
         .route("/api/login", post(login_or_register))
+        .route("/api/state", get(current_state))
         .route("/api/progress", post(save_progress))
         .route("/api/battle-logs", get(battle_logs))
         .fallback_service(ServeDir::new(public_dir))
@@ -303,10 +316,17 @@ async fn login_or_register(
     headers: HeaderMap,
     Json(req): Json<Credentials>,
 ) -> Result<(HeaderMap, Json<StateResponse>), ApiError> {
-    if req.username.trim().is_empty() || req.password.is_empty() {
+    let username = req.username.trim();
+    if username.is_empty() || req.password.is_empty() {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "Nama pengguna dan kata sandi wajib diisi.",
+        ));
+    }
+    if username.len() > MAX_USERNAME_LEN || req.password.len() > MAX_PASSWORD_LEN {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Nama pengguna atau kata sandi terlalu panjang.",
         ));
     }
     let auth_state = Arc::clone(&state);
@@ -448,6 +468,20 @@ fn persist_progress(
     let response = read_progress(&tx, user_id).map_err(internal_error)?;
     tx.commit().map_err(internal_error)?;
     Ok(response)
+}
+
+async fn current_state(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+) -> Result<([(header::HeaderName, &'static str); 1], Json<StateResponse>), ApiError> {
+    let user_id = session_user(&state, &headers)?;
+    let progress = tokio::task::spawn_blocking(move || {
+        let conn = lock(&state.db)?;
+        read_progress(&conn, user_id).map_err(internal_error)
+    })
+    .await
+    .map_err(internal_error)??;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(progress)))
 }
 
 async fn battle_logs(
