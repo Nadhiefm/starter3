@@ -1,0 +1,4 @@
+Ninja Adventure (CC0) by Pixel-Boy and AAA
+https://pixel-boy.itch.io/ninja-adventure-asset-pack
+UI source: https://github.com/pixel-boy/NinjaAdventure/tree/main/theme/theme_1
+Season textures: AI-generated for Vector Valley.
