@@ -1,3 +1,4 @@
+import { ground, atmosphere } from './climate.js';
 const TILE = 16;
 const COLUMNS = 48;
 const ROWS = 32;
@@ -9,10 +10,10 @@ const SIGNPOST = { x: 22, y: 14, type: 'signpost' };
 export const encounterNames = Object.freeze(['Trainer', 'Slime Lumut', 'Slime Embun', 'Slime Senja']);
 
 const encounters = [
-  { x: 26, y: 14, sprite: 'trainer' },
-  { x: 11, y: 11, sprite: 'moss-monster' },
-  { x: 38, y: 18, sprite: 'moss-monster', filter: 'hue-rotate(95deg)' },
-  { x: 10, y: 24, sprite: 'moss-monster', filter: 'hue-rotate(295deg)' },
+  { x: 26, y: 14, sprite: 'trainer-new' },
+  { x: 11, y: 11, sprite: 'slime' },
+  { x: 38, y: 18, sprite: 'slime', filter: 'hue-rotate(95deg)' },
+  { x: 10, y: 24, sprite: 'slime', filter: 'hue-rotate(295deg)' },
 ];
 
 const terrain = Array.from({ length: ROWS }, () => Array(COLUMNS).fill('lawn'));
@@ -275,24 +276,32 @@ function drawLantern(ctx, x, y) {
   rect(ctx, '#48665c', x + 6, y - 2, 5, 2);
 }
 
-function drawSignpost(ctx, x, y, image) {
-  if (image?.complete && image.naturalWidth) {
-    ctx.drawImage(image, x - 8, y - 4);
-  } else {
-    rect(ctx, '#644433', x + 6, y + 6, 5, 9);
-    rect(ctx, '#395b61', x - 7, y - 2, 30, 10);
-  }
+function drawSignpost(ctx, x, y) {
+  rect(ctx, '#462539', x + 5, y + 4, 6, 12);
+  rect(ctx, '#d18646', x + 6, y + 5, 2, 10);
+  rect(ctx, '#372034', x - 4, y - 4, 24, 15);
+  rect(ctx, '#ffcf82', x - 3, y - 3, 22, 12);
+  rect(ctx, '#9b4831', x - 2, y - 2, 20, 10);
+  const glyphs = ['111010010010110','111010010010010','101101110101101'];
+  glyphs.forEach((glyph, i) => {
+    for (let j=0;j<15;j++) if (glyph[j]==='1') {
+      rect(ctx, '#fff4ca', x+1+i*5+j%3, y+Math.floor(j/3),1,1);
+    }
+  });
 }
 
 function drawActor(ctx, actor, image, time) {
-  const x = actor.x * TILE;
-  const y = actor.y * TILE;
-  const slime = actor.sprite === 'moss-monster';
+  const x = Math.round(actor.x * TILE);
+  const y = Math.round(actor.y * TILE);
+  const slime = actor.sprite === 'slime';
   const bob = slime && (Math.floor(time / 220) + actor.id) % 5 === 0 ? 1 : 0;
   rect(ctx, '#32584455', x + 3, y + 12, 10, 3);
   if (image?.complete && image.naturalWidth) {
     ctx.filter = actor.filter ?? 'none';
-    ctx.drawImage(image, x, y - bob, TILE, TILE);
+    const moving = time && time - actor.stepAt >= 0 && time - actor.stepAt < 260;
+    const row = !slime && moving ? Math.floor(time / 100) % 4 : 0;
+    const col = slime ? Math.floor(time/180)%4 : actor.direction || 0;
+    ctx.drawImage(image, col*16, row*16, 16, 16, x, y - bob, 16, 16);
     ctx.filter = 'none';
     return;
   }
@@ -310,12 +319,16 @@ export class Courtyard {
   constructor(canvas) {
     canvas.width = WIDTH;
     canvas.height = HEIGHT;
+    this.canvas = canvas;
     this.ctx = canvas.getContext('2d');
     this.ctx.imageSmoothingEnabled = false;
-    this.player = { x: SPAWN[0], y: SPAWN[1], sprite: 'adventurer' };
+    this.player = { x: SPAWN[0], y: SPAWN[1], sprite: 'wizard' };
+    this.season = 0;
+    this.weather = 0;
+    this.motion = true;
     this.sprites = {};
     if (typeof Image !== 'undefined') {
-      for (const name of ['adventurer', 'trainer', 'moss-monster', 'polban-sign']) {
+      for (const name of ['wizard', 'trainer-new', 'slime', 'seasons']) {
         const image = new Image();
         image.src = new URL(`./sprites/${name}.png`, import.meta.url).href;
         this.sprites[name] = image;
@@ -326,6 +339,8 @@ export class Courtyard {
   // Move by whole tiles, stopping at the first obstacle. Diagonals need both side tiles clear.
   move(dx, dy) {
     if (!Number.isSafeInteger(dx) || !Number.isSafeInteger(dy)) return false;
+    const now = performance.now();
+    const from = this.position(now);
     const steps = Math.max(Math.abs(dx), Math.abs(dy));
     const startX = this.player.x;
     const startY = this.player.y;
@@ -336,10 +351,32 @@ export class Courtyard {
       const prevY = this.player.y;
       if (!canEnter(x, y) || (x !== prevX && y !== prevY &&
           (!canEnter(x, prevY) || !canEnter(prevX, y)))) break;
+      this.player.direction = dx ? (dx < 0 ? 2 : 3) : dy < 0 ? 1 : 0;
+      this.player.stepAt = now;
       this.player.x = x;
       this.player.y = y;
     }
-    return this.player.x !== startX || this.player.y !== startY;
+    const moved = this.player.x !== startX || this.player.y !== startY;
+    if (moved) this.from = from;
+    return moved;
+  }
+
+  position(now) {
+    const {x,y,stepAt} = this.player;
+    if (!this.motion || !this.from || now >= stepAt + 132) return {x,y};
+    const fraction = Math.max(0, (now - stepAt) / 132);
+    return {
+      x: this.from.x + (x - this.from.x)*fraction,
+      y: this.from.y + (y - this.from.y)*fraction,
+    };
+  }
+
+  resize() {
+    const ratio = innerWidth / innerHeight;
+    const h = Math.min(ROWS*TILE, COLUMNS*TILE/ratio, Math.max(192, 176/ratio));
+    this.canvas.width = Math.round(h*ratio);
+    this.canvas.height = Math.round(h);
+    this.ctx.imageSmoothingEnabled = false;
   }
 
   nearSignpost() {
@@ -354,26 +391,29 @@ export class Courtyard {
   }
 
   // Player coordinates use tiles. Camera coordinates are pixels in the map.
-  state() {
-    const { x, y } = this.player;
+  state({x,y} = this.player) {
+    const {width,height} = this.canvas;
     return {
       x, y,
-      cameraX: cameraOffset(x, WIDTH / 2, WIDTH, COLUMNS),
-      cameraY: cameraOffset(y, 112, HEIGHT, ROWS),
+      cameraX: Math.round(cameraOffset(x, width/2, width, COLUMNS)),
+      cameraY: Math.round(cameraOffset(y, height*.57, height, ROWS)),
     };
   }
 
   draw(timeMs = 0) {
     const ctx = this.ctx;
-    const { cameraX, cameraY } = this.state();
-    const time = Number.isFinite(timeMs) ? Math.max(0, timeMs) : 0;
+    const player = this.position(timeMs);
+    const { cameraX, cameraY } = this.state(player);
+    const time = this.motion && Number.isFinite(timeMs) ? Math.max(0, timeMs) : 0;
     ctx.save();
     ctx.translate(-cameraX, -cameraY);
-    const right = cameraX + WIDTH;
-    const bottom = cameraY + HEIGHT;
+    const right = cameraX + this.canvas.width;
+    const bottom = cameraY + this.canvas.height;
     for (let y = Math.floor(cameraY / TILE); y < Math.ceil(bottom / TILE); y++) {
       for (let x = Math.floor(cameraX / TILE); x < Math.ceil(right / TILE); x++) {
-        drawGround(ctx, x, y, time);
+        if (!ground(ctx, this.sprites.seasons, at(x,y), x, y, this.season)) {
+          drawGround(ctx, x, y, time);
+        }
       }
     }
 
@@ -382,19 +422,24 @@ export class Courtyard {
       prop.x * TILE >= cameraX - 24 && prop.x * TILE < right + 8 &&
       prop.y * TILE >= cameraY - 16 && prop.y * TILE < bottom + 16
     ));
-    visible.push({ ...this.player, type: 'actor' });
+    visible.push({ ...this.player, ...player, type: 'actor' });
     visible.sort((a, b) => a.y - b.y);
     for (const prop of visible) {
       const x = prop.x * TILE;
       const y = prop.y * TILE;
       switch (prop.type) {
-        case 'tree': drawTree(ctx, x, y, (prop.x + prop.y) % 3 === 0); break;
+        case 'tree':
+          ctx.filter = ['none','hue-rotate(-65deg) saturate(1.8)','saturate(.4) brightness(1.35)'][this.season];
+          drawTree(ctx, x, y, (prop.x + prop.y) % 3 === 0);
+          ctx.filter = 'none';
+          break;
         case 'tower': drawTower(ctx); break;
         case 'lantern': drawLantern(ctx, x, y); break;
-        case 'signpost': drawSignpost(ctx, x, y, this.sprites['polban-sign']); break;
+        case 'signpost': drawSignpost(ctx, x, y); break;
         case 'actor': drawActor(ctx, prop, this.sprites[prop.sprite], time); break;
       }
     }
     ctx.restore();
+    atmosphere(ctx, time, this.weather, this.season);
   }
 }
